@@ -19,6 +19,7 @@ from pathlib import Path
 
 ENABLED = Path(r"D:\qmtcode\REPO_ENABLED")
 DONE_DIR = Path(r"D:\qmtcode\repo_done")
+EXTRA_RESERVE_FILE = Path(r"D:\qmtcode\repo_reserve.json")
 WINDOWS = (("10:00:00", "11:20:00"), ("14:30:00", "14:50:00"))   # 上午只在确认空仓日借 (利率通常更高); 下午兜底
 RESERVE = 1000.0
 MAX_AMOUNT = 2_000_000.0
@@ -26,7 +27,20 @@ QTY_BOX_REPO = (367, 848)          # 10-27 量出: 选中 GC001 后「总量」�
 EST_LABEL = (300, 878)             # 「预估金额」标签 (纯文字, 点它无副作用)
 
 
-def plan_amount(cash, ticket):
+def extra_reserve(today, path=EXTRA_RESERVE_FILE):
+    """按日期读取额外保留现金 (如 {"2026-12-01": 100000}); 过期自动失效, 不存在或损坏返回 0。"""
+    p = Path(path)
+    if not p.exists():
+        return 0.0
+    try:
+        cfg = json.loads(p.read_text(encoding="utf-8"))
+        val = cfg.get(str(today), cfg.get("default", 0.0)) if isinstance(cfg, dict) else 0.0
+        return max(0.0, float(val or 0.0))
+    except (OSError, ValueError, TypeError):
+        return 0.0
+
+
+def plan_amount(cash, ticket, extra=0.0):
     """返回 (借出金额, 保留, 说明)。金额取 1000 的整数倍; 不足 1000 返回 0。"""
     reserve, why = RESERVE, "保留 1000 元"
     if ticket is None:
@@ -35,6 +49,10 @@ def plan_amount(cash, ticket):
     elif ticket.get("buy"):
         reserve += float(ticket.get("line_cash") or 0)
         why += f" + 今天策略有买入, 留出线内现金 {float(ticket.get('line_cash') or 0):,.0f}"
+    ex = max(0.0, float(extra or 0.0))
+    if ex > 0:
+        reserve += ex
+        why += f" + 额外保留 {ex:,.0f} 元"
     amount = min(MAX_AMOUNT, math.floor(max(0.0, float(cash or 0) - reserve) / 1000) * 1000)
     return float(amount), reserve, why
 
@@ -120,7 +138,7 @@ def run(dry_run, log=print, test_amount=None):
         return {"ok": True, "status": "defer_to_afternoon", "why": "今天不是确认空仓日 (或取不到计划), 留到 14:40 再判断",
                 "ticket_http": st, "ticket_error": None if st == 200 else str(resp.get("error"))[:200],
                 "ticket_trades": None if ticket is None else len(ticket.get("buy") or []) + len(ticket.get("sell") or [])}
-    amount, reserve, why = plan_amount(cash, ticket)
+    amount, reserve, why = plan_amount(cash, ticket, extra=extra_reserve(today))
     if dry_run and test_amount:                     # 只用于演练: 钱已借出时也能把填单流程走一遍
         amount, reserve, why, cash = float(test_amount), 0.0, f"演练金额 {test_amount}", max(cash, float(test_amount))
     log(f"可用 {cash:,.2f}; {why}; 借出 {amount:,.0f}")
