@@ -105,7 +105,7 @@ def _save_600(path, obj):
 
 
 # ---------------------------------------------------------------- open 平台
-def _http_json(url, payload=None, headers=None, method=None, timeout=60):
+def _http_json(url, payload=None, headers=None, method=None, timeout=60, tries=3):
     body = json.dumps(payload).encode() if payload is not None else None
     h = {"Content-Type": "application/json", "Platform": "open_platform",
          "User-Agent": "quant-strategy-feed/1.0"}
@@ -113,14 +113,20 @@ def _http_json(url, payload=None, headers=None, method=None, timeout=60):
         h.update(headers)
     req = urllib.request.Request(url, data=body, headers=h,
                                  method=method or ("POST" if body else "GET"))
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
-            return json.loads(r.read().decode("utf-8", "replace"))
-    except urllib.error.HTTPError as e:
+    for i in range(tries):
         try:
-            return json.loads(e.read().decode("utf-8", "replace"))
-        except Exception:
-            return {"code": e.code, "message": "HTTP %d" % e.code}
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                return json.loads(r.read().decode("utf-8", "replace"))
+        except urllib.error.HTTPError as e:
+            try:
+                return json.loads(e.read().decode("utf-8", "replace"))
+            except Exception:
+                return {"code": e.code, "message": "HTTP %d" % e.code}
+        except Exception as e:
+            if i == tries - 1:
+                raise
+            log(f"  API 请求重试 ({i + 1}/{tries - 1}): {type(e).__name__}")
+            time.sleep(3 * (i + 1))
 
 
 def open_token(force=False):
