@@ -72,6 +72,11 @@ LOCK_FILE = "/tmp/sync_tick_123.lock"
 PACK_RE = re.compile(r"^(\d{8})\.7z(?:\.(\d{3}))?$")  # 整包 20261103.7z 或分卷 20261104.7z.001
 DL_CONN = 8          # 并行分段下载连接数
 DL_TRIES = 30        # 每段最多续传次数
+# 12-01 起 123 对香港/境外 IP 把 302 调度到 download-default-cdn.cjjd15.com:30443,
+# 跨境端口 :30443 在 TLS 握手即被 Reset (Connection reset by peer), 而同一签名路径换国内 443 CDN 节点直通 206。
+FALLBACK_CDN_HOSTS = tuple(
+    h.strip() for h in os.environ.get("PAN123_CDN_HOSTS", "222-184-110-82-v3.pd1.cjjd19.com").split(",") if h.strip()
+)
 
 
 def is_pack(name):
@@ -319,6 +324,45 @@ def _fetch_range(url, part, start, end, got, tries=DL_TRIES):
         raise RuntimeError(f"分段 {start}-{end} 不完整: {got[start]} 字节")
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _probe_range_ok(url, timeout=12):
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0", "Range": "bytes=0-0"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.status == 206
+    except Exception:
+        return False
+
+
+def _resolve_download_url(url):
+    """拿到 302 实际节点; 若原节点不可达 (如境外调度到被 Reset 的 :30443), 自动切换可用 443 CDN 节点。"""
+    opener = urllib.request.build_opener(_NoRedirect)
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+    loc = None
+    try:
+        opener.open(req, timeout=15)
+    except urllib.error.HTTPError as e:
+        if e.code in (301, 302, 303, 307, 308):
+            loc = e.headers.get("Location")
+    except Exception:
+        return url
+    if not loc:
+        return url
+    if _probe_range_ok(loc):
+        return loc
+    parsed = urllib.parse.urlsplit(loc)
+    for host in FALLBACK_CDN_HOSTS:
+        cand = urllib.parse.urlunsplit((parsed.scheme, host, parsed.path, parsed.query, parsed.fragment))
+        if _probe_range_ok(cand):
+            log(f"  CDN 节点 {parsed.netloc} 不可达, 自动切换至 {host}")
+            return cand
+    return loc
+
+
 def download(file_id, month, name, size, etag=""):
     """open 平台下载: DL_CONN 段并行写 .part, 校验大小和 MD5 (123 的 etag 就是 MD5) 后原子改名。
     跨境链路白天单连接常只有 0.5~1 MB/s (11-06 15:40 实测), 8 段并行约 3 倍。"""
@@ -329,6 +373,7 @@ def download(file_id, month, name, size, etag=""):
     url = (j.get("data") or {}).get("downloadUrl")
     if not url:
         raise RuntimeError("无 downloadUrl: %s" % name)
+    url = _resolve_download_url(url)
     dirp = os.path.join(DEST, month)
     os.makedirs(dirp, exist_ok=True)
     part = os.path.join(dirp, name + ".part")
