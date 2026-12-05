@@ -87,6 +87,27 @@ status = {"started_at": None, "finished_at": None, "ok": False,
           "skipped_reason": None, "stages": {}}
 
 
+def t1_only_flag(used_feats):
+    """按线上实际在用特征决定 build_t1_augmented 的 --only 参数, 避免未用的族误拦管线。"""
+    used = used_feats or []
+    has_a = any(c.startswith("t1a_") for c in used)
+    has_b = any(c.startswith("t1b_") for c in used)
+    if has_b and not has_a:
+        return ["--only", "t1b"]
+    if has_a and not has_b:
+        return ["--only", "t1a"]
+    return []
+
+
+def needs_augment_resume(k_max, before_train, tick1_max):
+    """基础矩阵 v24 已前进到 k_max, 但 tick1 矩阵仍落后 (前次在 §4.2/4.3/4.5 中途失败) -> 续跑增广与出信号。"""
+    if before_train is None or k_max is None:
+        return False
+    if pd.Timestamp(k_max) > pd.Timestamp(before_train):
+        return False
+    return tick1_max is None or pd.Timestamp(tick1_max) < pd.Timestamp(before_train)
+
+
 def log(msg):
     print(f"[{datetime.now():%H:%M:%S}] {msg}", flush=True)
 
@@ -320,8 +341,16 @@ def main():
         log(f"WARN 交易日历环节异常(不影响出信号): {e}")
         stage("trading_calendar", ok=False, error=str(e)[:300])
 
-    # ── 2. 非交易日/数据未更新 -> 干净退出 ──
-    if (not a.force and before_train is not None and k_max is not None
+    # ── 2. 非交易日/数据未更新 -> 干净退出 (若上次在 §4.2~4.5 失败致 tick1 落后则续跑) ──
+    tick1_path = PROC / "training_data_pit_v24_tick1.parquet"
+    before_tick1 = (pd.read_parquet(tick1_path, columns=["date"])["date"].max()
+                    if tick1_path.exists() else None)
+    resume_augment = (not a.force and needs_augment_resume(k_max, before_train, before_tick1))
+    if resume_augment:
+        log(f"检测到上次增广未完成 (v24={pd.Timestamp(before_train).date()}, "
+            f"tick1={pd.Timestamp(before_tick1).date() if before_tick1 is not None else None}), "
+            "跳过基础矩阵重建, 直接续跑增广与出信号")
+    elif (not a.force and before_train is not None and k_max is not None
             and pd.Timestamp(k_max) <= pd.Timestamp(before_train)):
         status["skipped_reason"] = (
             f"K线最新日 {pd.Timestamp(k_max).date()} 未超过训练集 "
@@ -339,80 +368,60 @@ def main():
         save_status()
         return 0
 
-    # ── 2.5 外部数据日更 (资金流 / 两融) ──
-    # 2026-08-09 查出的根因: 这条链路里【从来没有】资金流拉取, pull_fundflow_shard.py
-    # 只被手工调用过。于是资金流表停在最后一次人工操作的日期(08-04), 而 K 线一直在走,
-    # 导致全部资金面特征在最新日逐渐变 NaN —— 不报错、只是慢慢腐烂。
-    #
-    # 用 tushare 而非旧源: moneyflow 覆盖每日 5100+ 只(旧源的 dde_net 只有 243 只),
-    # 且 net_mf_amount 与旧源 fund_flow 对账中位比值 10000.0028 / 相关 0.9996,
-    # 是同一口径的万元→元换算。margin_detail.rzrqye 与 mtss_balance 同理(比值 1.000000)。
-    #
-    # 不能让它拖垮整条管线: 拉取失败只是数据停在昨天(特征退化由 validate_new_train
-    # 的在用特征 NaN 上限兜住), 而 raise 会导致当晚彻底没有信号。故与 trading_calendar
-    # 同样处理 —— 整块 try 兜住, 失败只记 stage 不中断。
-    # k_max 可能为 None(K线日期取不到): 早退分支要求 k_max is not None, 所以那种情况
-    # 会一路走到这里。此时退回用当天算回看起点, 不能让 pd.Timestamp(None)=NaT 废掉这步。
-    _since = ((pd.Timestamp(k_max) if k_max is not None else pd.Timestamp.now())
-              - pd.Timedelta(days=90)).strftime("%Y%m%d")
-    for _iface in ("moneyflow", "margin_detail"):
+    if resume_augment:
+        info = {"max_date": str(pd.Timestamp(before_train).date())}
+    else:
+        # ── 2.5 外部数据日更 (资金流 / 两融) ──
+        _since = ((pd.Timestamp(k_max) if k_max is not None else pd.Timestamp.now())
+                  - pd.Timedelta(days=90)).strftime("%Y%m%d")
+        for _iface in ("moneyflow", "margin_detail"):
+            try:
+                run([PY, "-u", "-m", "pipeline.pull_tushare", _iface,
+                     "--start", _since, "--refresh-days", "5"],
+                    f"pull_{_iface}", timeout=1800)
+            except Exception as e:
+                log(f"WARN {_iface} 日更失败(不中断, 数据将停在上一次成功日): {e}")
+                stage(f"pull_{_iface}", ok=False, error=str(e)[:300])
+
+        # ── 2.6 宏观数据日更 (SOX/商品指数/中债/美债/汇率) ──
         try:
-            # --refresh-days 5: margin_detail 是延迟发布的, 实测当日傍晚只有 1994 只、
-            # 次日才补齐到 4422 只。默认的"拉过就不再拉"会把这份残缺永久冻结, 所以
-            # 每次重拉尾部 5 天。重拉安全 —— save_by_year 按主键 keep="last" 覆盖。
-            run([PY, "-u", "-m", "pipeline.pull_tushare", _iface,
-                 "--start", _since, "--refresh-days", "5"],
-                f"pull_{_iface}", timeout=1800)
+            run([PY, "-u", "-m", "pipeline.pull_macro"], "pull_macro", timeout=900)
         except Exception as e:
-            # 缺口超过 90 天要手动全量补: python -m pipeline.pull_tushare moneyflow
-            log(f"WARN {_iface} 日更失败(不中断, 数据将停在上一次成功日): {e}")
-            stage(f"pull_{_iface}", ok=False, error=str(e)[:300])
+            log(f"WARN 宏观日更失败(不中断, 宏观特征将沿用前值): {e}")
+            stage("pull_macro", ok=False, error=str(e)[:300])
 
-    # ── 2.6 宏观数据日更 (SOX/商品指数/中债/美债/汇率) ──
-    # 2026-08-13 上线: 旧 iFinD 系宏观 parquet 从来没进过日更(和资金流同一类根因),
-    # SOX/USDCNH 等停在 7 月初, FB 特征集的 13 个宏观特征在最新日全 NaN。
-    # 现改由 tushare(汇率/美债) + akshare(SOX/商品指数/中债) 供给,
-    # 全部源与旧值 2024 年后逐日对账通过(见 pipeline/pull_macro.py 头注)。
-    # 同样 try 兜住: 拉取失败只是宏观停在昨天(calc_commodity_features 对齐交易日时
-    # ffill limit=5, 断供 5 个交易日后宏观特征才开始变 NaN, 有缓冲窗口), 不能拖垮管线。
-    try:
-        run([PY, "-u", "-m", "pipeline.pull_macro"], "pull_macro", timeout=900)
-    except Exception as e:
-        log(f"WARN 宏观日更失败(不中断, 宏观特征将沿用前值): {e}")
-        stage("pull_macro", ok=False, error=str(e)[:300])
+        # ── 3. 重建特征 -> 临时训练集 ──
+        run([PY, "-u", "-m", "pipeline.feature_engine",
+             "--no-incremental" if a.force else "--incremental",
+             "--procs", str(a.feat_procs),
+             "--watchlist", WATCHLIST, "--out", TMP_FILE],
+            "build_features", timeout=14400)
 
-    # ── 3. 重建特征 -> 临时训练集 ──
-    run([PY, "-u", "-m", "pipeline.feature_engine",
-         "--no-incremental" if a.force else "--incremental",
-         "--procs", str(a.feat_procs),
-         "--watchlist", WATCHLIST, "--out", TMP_FILE],
-        "build_features", timeout=14400)
+        # ── 4. 校验后原子替换 ──
+        problems, info = validate_new_train(tmp_path, train_path,
+                                            require_advance=not a.force)
+        status["new_train_info"] = info
+        for w in info.get("warnings", []):
+            log(f"警告: {w}")
+        if problems:
+            stage("validate", ok=False, problems=problems, info=info)
+            raise RuntimeError("新训练集校验不通过:\n  - " + "\n  - ".join(problems))
+        stage("validate", ok=True, info=info)
+        log(f"校验通过: {info}")
 
-    # ── 4. 校验后原子替换 ──
-    problems, info = validate_new_train(tmp_path, train_path,
-                                        require_advance=not a.force)
-    status["new_train_info"] = info
-    for w in info.get("warnings", []):
-        log(f"警告: {w}")
-    if problems:
-        stage("validate", ok=False, problems=problems, info=info)
-        raise RuntimeError("新训练集校验不通过:\n  - " + "\n  - ".join(problems))
-    stage("validate", ok=True, info=info)
-    log(f"校验通过: {info}")
-
-    if train_path.exists():
-        bak_dir = PROC / "backup"
-        bak_dir.mkdir(exist_ok=True)
-        bak = bak_dir / f"{train_path.stem}_{datetime.now():%Y%m%d_%H%M%S}.parquet"
-        shutil.copy2(train_path, bak)
-        # 只留最近5份备份, 训练集单个几百MB
-        olds = sorted(bak_dir.glob(f"{train_path.stem}_*.parquet"))
-        for p in olds[:-5]:
-            p.unlink()
-        log(f"旧训练集已备份: {bak.name}")
-    tmp_path.replace(train_path)
-    stage("swap_train", ok=True, path=str(train_path))
-    log(f"训练集已更新 -> {info['max_date']}")
+        if train_path.exists():
+            bak_dir = PROC / "backup"
+            bak_dir.mkdir(exist_ok=True)
+            bak = bak_dir / f"{train_path.stem}_{datetime.now():%Y%m%d_%H%M%S}.parquet"
+            shutil.copy2(train_path, bak)
+            # 只留最近5份备份, 训练集单个几百MB
+            olds = sorted(bak_dir.glob(f"{train_path.stem}_*.parquet"))
+            for p in olds[:-5]:
+                p.unlink()
+            log(f"旧训练集已备份: {bak.name}")
+        tmp_path.replace(train_path)
+        stage("swap_train", ok=True, path=str(train_path))
+        log(f"训练集已更新 -> {info['max_date']}")
 
     # ── 4.2 CGO 行为特征增广 (GF1-G1 门控融合的数据层, 2026-08-22 起) ──
     # feature_engine 每晚从头重建矩阵, 会丢掉增广列, 所以这里每晚重加。
@@ -439,8 +448,9 @@ def main():
     # 不靠人记得回来改这里。目前(列建而不用)失败只记 stage。
     _t1_used = sorted(c for c in (live_used_features() or [])
                       if c.startswith(("t1a_", "t1b_")))
+    _t1_only = t1_only_flag(_t1_used)
     try:
-        run([PY, "-u", "scripts/build_t1_augmented.py", "--source", TRAIN_FILE],
+        run([PY, "-u", "scripts/build_t1_augmented.py", "--source", TRAIN_FILE, *_t1_only],
             "build_t1", timeout=3600)
     except Exception as e:
         if _t1_used:
